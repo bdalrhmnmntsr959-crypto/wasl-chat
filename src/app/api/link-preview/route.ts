@@ -97,12 +97,13 @@ function requestHtmlSafely(target: SafeRemoteUrl): Promise<HtmlResponse> {
       ? new https.Agent({ keepAlive: false, lookup })
       : new http.Agent({ keepAlive: false, lookup });
     let settled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let request: http.ClientRequest | undefined;
+    const timer = setTimeout(() => request?.destroy(new Error("Upstream request timed out")), TIMEOUT_MS);
 
     const finish = (error?: Error, response?: HtmlResponse) => {
       if (settled) return;
       settled = true;
-      if (timer) clearTimeout(timer);
+      clearTimeout(timer);
       agent.destroy();
       if (error) reject(error);
       else if (response) resolve(response);
@@ -151,10 +152,9 @@ function requestHtmlSafely(target: SafeRemoteUrl): Promise<HtmlResponse> {
         Accept: "text/html,application/xhtml+xml",
       },
     };
-    const request = target.url.protocol === "https:"
+    request = target.url.protocol === "https:"
       ? https.request(target.url, { ...options, agent: agent as https.Agent }, onResponse)
       : http.request(target.url, options, onResponse);
-    timer = setTimeout(() => request.destroy(new Error("Upstream request timed out")), TIMEOUT_MS);
     request.on("error", (error) => finish(error));
     request.end();
   });
