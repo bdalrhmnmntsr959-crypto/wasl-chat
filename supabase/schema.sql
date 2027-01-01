@@ -153,7 +153,7 @@ stable
 security definer
 set search_path = public
 as $$
-  select exists (
+  select coalesce(p_user_id = auth.uid(), false) and exists (
     select 1
     from public.conversation_members cm
     where cm.conversation_id = p_conversation_id
@@ -778,11 +778,6 @@ create policy "conv_members_select_member"
   using (public.is_conversation_member(conversation_id, auth.uid()));
 
 drop policy if exists "conv_members_update_own" on public.conversation_members;
-create policy "conv_members_update_own"
-  on public.conversation_members for update
-  to authenticated
-  using (user_id = auth.uid())
-  with check (user_id = auth.uid());
 
 -- 7.5 messages
 drop policy if exists "messages_select_member" on public.messages;
@@ -817,6 +812,7 @@ create policy "messages_delete_sender"
 -- =============================================================================
 -- 8. الصلاحيات (Grants) على دوال RPC
 -- =============================================================================
+revoke execute on function public.is_conversation_member(uuid, uuid) from public, anon;
 grant execute on function public.is_conversation_member(uuid, uuid) to authenticated;
 grant execute on function public.search_users(text, integer) to authenticated;
 grant execute on function public.add_friend_one_click(uuid) to authenticated;

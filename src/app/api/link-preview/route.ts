@@ -1,4 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
+import http, { type IncomingHttpHeaders, type IncomingMessage } from "node:http";
+import https from "node:https";
 import dns from "node:dns/promises";
 import net from "node:net";
 import { linkPreviewRequestSchema } from "@/lib/validators";
@@ -9,40 +11,50 @@ const MAX_BYTES = 512 * 1024; // 512 KB
 const TIMEOUT_MS = 5000;
 const MAX_REDIRECTS = 3;
 
+type SafeRemoteUrl = { url: URL; address: string; family: 4 | 6 };
+type HtmlResponse = { statusCode: number; headers: IncomingHttpHeaders; body: Buffer };
+
 function isPrivateIp(ip: string): boolean {
   const cleanIp = ip.startsWith("::ffff:") ? ip.slice(7) : ip;
 
   if (net.isIPv4(cleanIp)) {
     const parts = cleanIp.split(".").map(Number);
-    const [a, b] = parts;
+    const [a, b, c] = parts;
     if (a === 0 || a === 10 || a === 127) return true;
     if (a === 169 && b === 254) return true;
     if (a === 172 && b >= 16 && b <= 31) return true;
     if (a === 192 && b === 168) return true;
+    if (a === 192 && b === 0) return true;
     if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true;
+    if (a === 198 && b === 51 && c === 100) return true;
+    if (a === 203 && b === 0 && c === 113) return true;
     if (a >= 224) return true;
     return false;
   }
 
   if (net.isIPv6(cleanIp)) {
     const lower = cleanIp.toLowerCase();
-    if (lower === "::1" || lower === "::") return true;
-    if (lower.startsWith("fc") || lower.startsWith("fd")) return true;
-    if (lower.startsWith("fe80")) return true;
-    if (lower.startsWith("ff")) return true;
+    if (lower.startsWith("::ffff:")) return true;
+    const firstSegment = lower.split(":")[0];
+    const first = Number.parseInt(firstSegment || "0", 16);
+    if (!Number.isFinite(first) || (first & 0xe000) !== 0x2000) return true;
+    if (lower.startsWith("2001:db8:")) return true;
     return false;
   }
 
   return true;
 }
 
-async function assertSafeRemoteUrl(rawUrl: string): Promise<URL> {
+async function assertSafeRemoteUrl(rawUrl: string): Promise<SafeRemoteUrl> {
   const url = new URL(rawUrl);
   if (url.protocol !== "http:" && url.protocol !== "https:") {
     throw new Error("Unsafe protocol");
   }
 
-  const hostname = url.hostname.toLowerCase();
+  if (url.username || url.password) throw new Error("Credentials in URL are not allowed");
+
+  const hostname = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
   if (
     hostname === "localhost" ||
     hostname.endsWith(".local") ||
@@ -51,9 +63,10 @@ async function assertSafeRemoteUrl(rawUrl: string): Promise<URL> {
     throw new Error("Blocked hostname");
   }
 
-  if (net.isIP(hostname)) {
+  const family = net.isIP(hostname);
+  if (family) {
     if (isPrivateIp(hostname)) throw new Error("Blocked IP");
-    return url;
+    return { url, address: hostname, family: family as 4 | 6 };
   }
 
   const records = await dns.lookup(hostname, { all: true });
@@ -63,7 +76,88 @@ async function assertSafeRemoteUrl(rawUrl: string): Promise<URL> {
       throw new Error("Blocked resolved IP");
     }
   }
-  return url;
+  const record = records[0];
+  return { url, address: record.address, family: record.family as 4 | 6 };
+}
+
+function requestHtmlSafely(target: SafeRemoteUrl): Promise<HtmlResponse> {
+  return new Promise((resolve, reject) => {
+    const lookup = ((...args: unknown[]) => {
+      const callback = args.at(-1);
+      if (typeof callback !== "function") throw new Error("Invalid DNS callback");
+      const options = args[1];
+      if (typeof options === "object" && options !== null && "all" in options && options.all === true) {
+        callback(null, [{ address: target.address, family: target.family }]);
+      } else {
+        callback(null, target.address, target.family);
+      }
+    }) as NonNullable<http.RequestOptions["lookup"]>;
+
+    const agent = target.url.protocol === "https:"
+      ? new https.Agent({ keepAlive: false, lookup })
+      : new http.Agent({ keepAlive: false, lookup });
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const finish = (error?: Error, response?: HtmlResponse) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      agent.destroy();
+      if (error) reject(error);
+      else if (response) resolve(response);
+      else reject(new Error("Empty upstream response"));
+    };
+
+    const onResponse = (response: IncomingMessage) => {
+      const statusCode = response.statusCode ?? 0;
+      const headers = response.headers;
+      response.on("error", (error) => finish(error));
+      const contentType = String(headers["content-type"] ?? "");
+      if (
+        statusCode < 200 || statusCode >= 300 ||
+        (!contentType.includes("text/html") && !contentType.includes("application/xhtml"))
+      ) {
+        finish(undefined, { statusCode, headers, body: Buffer.alloc(0) });
+        return;
+      }
+
+      const chunks: Buffer[] = [];
+      let total = 0;
+      response.on("data", (chunk: Buffer | Uint8Array | string) => {
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        const remaining = MAX_BYTES - total;
+        if (remaining <= 0) {
+          finish(undefined, { statusCode, headers, body: Buffer.concat(chunks, total) });
+          return;
+        }
+        const slice = buffer.subarray(0, remaining);
+        chunks.push(slice);
+        total += slice.byteLength;
+        if (slice.byteLength < buffer.byteLength) {
+          finish(undefined, { statusCode, headers, body: Buffer.concat(chunks, total) });
+        }
+      });
+      response.on("end", () => {
+        finish(undefined, { statusCode, headers, body: Buffer.concat(chunks, total) });
+      });
+    };
+
+    const options: http.RequestOptions = {
+      method: "GET",
+      agent: agent as http.Agent,
+      headers: {
+        "User-Agent": "WaslChatLinkPreview/1.0 (+https://wasl.local)",
+        Accept: "text/html,application/xhtml+xml",
+      },
+    };
+    const request = target.url.protocol === "https:"
+      ? https.request(target.url, { ...options, agent: agent as https.Agent }, onResponse)
+      : http.request(target.url, options, onResponse);
+    timer = setTimeout(() => request.destroy(new Error("Upstream request timed out")), TIMEOUT_MS);
+    request.on("error", (error) => finish(error));
+    request.end();
+  });
 }
 
 function decodeHtmlEntities(input: string): string {
@@ -138,73 +232,31 @@ async function fetchHtmlSafely(initialUrl: string): Promise<{ html: string; fina
   let currentUrl = await assertSafeRemoteUrl(initialUrl);
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+    const response = await requestHtmlSafely(currentUrl);
 
-    let response: Response;
-    try {
-      response = await fetch(currentUrl.toString(), {
-        method: "GET",
-        redirect: "manual",
-        signal: controller.signal,
-        headers: {
-          "User-Agent": "WaslChatLinkPreview/1.0 (+https://wasl.local)",
-          Accept: "text/html,application/xhtml+xml",
-        },
-      });
-    } finally {
-      clearTimeout(timer);
-    }
-
-    if (response.status >= 300 && response.status < 400) {
-      const location = response.headers.get("location");
+    if (response.statusCode >= 300 && response.statusCode < 400) {
+      const location = response.headers.location;
       if (!location || hop === MAX_REDIRECTS) {
         throw new Error("Redirect limit reached");
       }
-      const nextUrl = new URL(location, currentUrl).toString();
+      if (typeof location !== "string") throw new Error("Invalid redirect location");
+      const nextUrl = new URL(location, currentUrl.url).toString();
       currentUrl = await assertSafeRemoteUrl(nextUrl);
       continue;
     }
 
-    if (!response.ok) {
-      throw new Error(`Upstream HTTP ${response.status}`);
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw new Error(`Upstream HTTP ${response.statusCode}`);
     }
 
-    const contentType = response.headers.get("content-type") ?? "";
+    const contentType = String(response.headers["content-type"] ?? "");
     if (!contentType.includes("text/html") && !contentType.includes("application/xhtml")) {
       throw new Error("Unsupported content type");
     }
 
-    const reader = response.body?.getReader();
-    if (!reader) {
-      return { html: "", finalUrl: currentUrl };
-    }
-
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    while (total < MAX_BYTES) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        total += value.byteLength;
-        chunks.push(value);
-      }
-    }
-    await reader.cancel().catch(() => {});
-
-    const merged = new Uint8Array(Math.min(total, MAX_BYTES));
-    let offset = 0;
-    for (const chunk of chunks) {
-      const remaining = merged.byteLength - offset;
-      if (remaining <= 0) break;
-      const slice = chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk;
-      merged.set(slice, offset);
-      offset += slice.byteLength;
-    }
-
     return {
-      html: new TextDecoder("utf-8", { fatal: false }).decode(merged),
-      finalUrl: currentUrl,
+      html: new TextDecoder("utf-8", { fatal: false }).decode(response.body),
+      finalUrl: currentUrl.url,
     };
   }
 
